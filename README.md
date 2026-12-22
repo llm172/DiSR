@@ -8,7 +8,9 @@ This repository runs the zero-shot comparisons in Table 1 and Figure 3. Each tri
 - **OPRO** starts with that instruction and optimizes it directly on each target's adaptation set.
 - **DiSR** first maximizes the unweighted mean accuracy across source tasks. Each target then gets a fresh search initialized by scoring the scaffold on its adaptation set. The proposer sees the fixed scaffold at every step and makes small task-specific edits.
 
-Each search runs for 100 steps. PaLM 2-L-IT proposes eight candidates per step at temperature 0.7 and top-p 0.95. The meta-prompt includes up to ten of the best distinct instructions with their scores and one rotating example per task. PaLM 2-L scores each candidate by accuracy. Evaluation uses only the selected instruction and the current question with its four options.
+Each search runs for 100 steps. PaLM 2-L-IT proposes eight candidates per step at temperature 0.7 and top-p 0.95. PaLM 2-L scores each candidate by accuracy. The meta-prompt shows up to ten of the best distinct instructions in ascending score order. It displays whole percentages while selection uses full precision.
+
+Each step shows the proposer one example per task in a seeded, shuffled order. OPRO and DiSR use the same target examples at each step. Zero-shot evaluation uses only the selected instruction and the current question with its four options.
 
 ## Setup
 
@@ -23,7 +25,7 @@ Set `DISR_BASE_URL` in the environment to the API base of a chat-completions gat
 The gateway must route the model names in [src/models.py](src/models.py) to their corresponding models. It must accept a single user message at `POST chat/completions` and return indexed choices with text in `message.content`.
 
 - The proposer accepts `n=8`, `temperature`, `top_p` and `seed`. Each response ends with the proposed instruction in square brackets.
-- The scorer and evaluators use greedy decoding with one answer token, A through D. For commonsense evaluation, the gateway must also return the emitted token and its natural log probability in `logprobs.content`.
+- The scorer and evaluators use greedy decoding with one answer token, A through D. For commonsense evaluation, `logprobs.content` must contain the emitted token and its natural log probability from the model distribution before greedy selection.
 
 ## Data
 
@@ -40,6 +42,10 @@ All tasks accept one JSON object per line. Include any passage in the question. 
 ```json
 {"question":"Which number is even?","choices":["1","2","3","5"],"answer":"B"}
 ```
+
+For a benchmark with several target subtasks, include a `"subtask"` field on every adaptation and evaluation record. Use the same set of names in both splits. For example, `"subtask":"diagnosis"` in MedMCQA selects the prompt for `medmcqa/diagnosis`. Each subtask gets its own OPRO and DiSR searches. The runner pools predictions within each benchmark before computing metrics. Omitting the field treats the whole file as one task.
+
+Use one source file per source subtask. Its filename stem identifies the subtask and must match the `subtask` field if present. Keep source subtasks separate from all targets in the domain.
 
 The loader also reads the native files below. Rename each file as shown. A normalized JSONL file can replace a native file with the same stem. Supply only one file per task and split.
 

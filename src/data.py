@@ -4,6 +4,7 @@ import csv
 import json
 import random
 import re
+from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -13,6 +14,7 @@ class Example:
     question: str
     choices: tuple[str, str, str, str]
     answer: str
+    subtask: str | None = None
 
 
 # A.1. (split, full size, sample size). Keep all rows unless sampling is specified.
@@ -94,17 +96,26 @@ def _read(path: Path) -> list[Example]:
             rows = f
         for i, row in enumerate(rows, 1):
             try:
+                subtask = None
                 if path.suffix == ".txt":
                     q, choices, answer = _logiqa(row)
                 else:
-                    q, choices, answer = _decode(json.loads(row) if isinstance(row, str) else row)
+                    record = json.loads(row) if isinstance(row, str) else row
+                    q, choices, answer = _decode(record)
+                    subtask = record.get("subtask")
+                    if subtask is not None:
+                        if not isinstance(subtask, str) or not subtask.strip():
+                            raise ValueError("expected a nonempty subtask name")
+                        subtask = subtask.strip()
                 if not isinstance(choices, list) or len(choices) != 4:
                     raise ValueError("expected four choices")
                 if any(not isinstance(s, str) or not s.strip() for s in (q, *choices)):
                     raise ValueError("question and choices must be nonempty text")
                 if answer not in tuple(LETTERS):
                     raise ValueError("expected exactly one label A, B, C or D")
-                examples.append(Example(q.strip(), tuple(s.strip() for s in choices), answer))
+                examples.append(
+                    Example(q.strip(), tuple(s.strip() for s in choices), answer, subtask)
+                )
             except (TypeError, KeyError, ValueError, AttributeError) as exc:
                 raise ValueError(f"{path}, row {i}: {exc}") from exc
     if not examples:
@@ -117,6 +128,17 @@ def _load(directory: Path, task: str) -> list[Example]:
     if len(files) != 1:
         raise ValueError(f"expected exactly one file for {task} in {directory}")
     return _read(files[0])
+
+
+def target_groups(task: str, rows: list[Example]) -> dict[str, list[Example]]:
+    """Keep the benchmark as the reporting unit, with one prompt per target subtask."""
+    groups = defaultdict(list)
+    for row in rows:
+        key = task if row.subtask is None else f"{task}/{row.subtask}"
+        groups[key].append(row)
+    if task in groups and len(groups) > 1:
+        raise ValueError(f"{task}: missing subtask labels on some questions")
+    return dict(groups)
 
 
 def _check_disjoint(sources, adapt, test):
@@ -140,17 +162,31 @@ def load_domain(root: Path, domain: str, seed: int):
     directory = Path(root) / domain
     specs = TARGETS[domain]
     names = sorted(p.stem for p in (directory / "source").glob("*.jsonl"))
-    if len(names) < 2 or set(n.casefold() for n in names).intersection(specs):
+    source_names = {n.casefold() for n in names}
+    if len(source_names) < 2 or source_names.intersection(specs):
         raise ValueError(f"{domain}: supply at least two source tasks distinct from all targets")
     sources = {name: _read(directory / "source" / f"{name}.jsonl") for name in names}
-    adapt = {name: _load(directory / "adapt", name) for name in specs}
+    for name, rows in sources.items():
+        if any(row.subtask and row.subtask.casefold() != name.casefold() for row in rows):
+            raise ValueError(f"{name}: each source file must contain one matching subtask")
+    adapt = {}
     test = {}
     for name, (split, total, _) in specs.items():
+        groups = target_groups(name, _load(directory / "adapt", name))
         examples = _load(directory / split, name)
         if len(examples) != total:
             raise ValueError(f"expected all {total} rows for {name} {split}, found {len(examples)}")
+        if groups.keys() != target_groups(name, examples).keys():
+            raise ValueError(f"{name}: adaptation and evaluation subtasks must match")
+        if any(row.subtask and row.subtask.casefold() in source_names for row in examples):
+            raise ValueError(f"{name}: source and target subtasks must be distinct")
+        adapt.update(groups)
         test[name] = examples
     _check_disjoint(sources, adapt, test)
+    # Rotate through randomized training examples in the same order for OPRO and DiSR.
+    rng = random.Random(f"{domain}/training/{seed}")
+    for rows in (*sources.values(), *adapt.values()):
+        rng.shuffle(rows)
     for name, (_, _, sample) in specs.items():
         if sample:
             test[name] = random.Random(seed).sample(test[name], sample)

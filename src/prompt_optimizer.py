@@ -1,6 +1,5 @@
 """DiSR scaffold discovery, residual learning and the matched OPRO control."""
 
-import re
 from collections.abc import Callable, Mapping, Sequence
 from statistics import fmean
 from typing import Protocol
@@ -40,7 +39,7 @@ def _meta_prompt(
     """Figures 2 and 6–7. Keep the best distinct instructions, best last."""
     top = sorted(history, key=history.get, reverse=True)[:HISTORY]
     pairs = "\n\n".join(
-        f"Prompt{i}:\n{prompt}\nScore: {history[prompt] * 100:.6g}"
+        f"Prompt{i}:\n{prompt}\nScore: {history[prompt] * 100:.0f}"
         for i, prompt in enumerate(reversed(top), 1)
     )
     schema = "\n\n".join(
@@ -68,11 +67,21 @@ def _meta_prompt(
 
 
 def _instruction(response: str) -> str:
-    # The analysis preceding the final bracketed instruction is never scored.
-    match = re.search(r"\[([^\[\]]+)\]\s*$", response)
-    if not match or not match[1].strip():
-        raise ValueError("expected a final nonempty [instruction] from the proposer")
-    return match[1].strip()
+    # A proposed instruction may itself contain bracketed answer labels.
+    text = response.rstrip().removesuffix(".").rstrip()
+    if text.endswith("]"):
+        depth = 0
+        for i in range(len(text) - 1, -1, -1):
+            if text[i] == "]":
+                depth += 1
+            elif text[i] == "[":
+                depth -= 1
+                if depth == 0:
+                    prompt = text[i + 1 : -1].strip()
+                    if prompt:
+                        return prompt
+                    break
+    raise ValueError("expected a final nonempty [instruction] from the proposer")
 
 
 def optimize(

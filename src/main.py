@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from statistics import fmean, stdev
 
-from data import TARGETS, load_domain
+from data import TARGETS, load_domain, target_groups
 from metrics import evaluate
 from models import EVALUATORS, Models, connect
 from prompt_optimizer import manual_prompt, optimize
@@ -31,14 +31,22 @@ def learn(domain, sources, adapt, models):
 def benchmark(domain, prompts, test, models, evaluators):
     """Score the same held-out questions across methods within a trial."""
     calibrate = domain == "commonsense"
+    datasets = {task: target_groups(task, rows) for task, rows in test.items()}
     for model in evaluators:
         for method in ("Manual", "OPRO", "DiSR"):
             pooled = []
-            for task, rows in test.items():
-                outputs = models.predict(model, prompts[task][method], rows, confidence=calibrate)
-                hits = [label == row.answer for (label, _), row in zip(outputs, rows, strict=True)]
+            for task, groups in datasets.items():
+                hits, probabilities = [], []
+                for target, rows in groups.items():
+                    outputs = models.predict(
+                        model, prompts[target][method], rows, confidence=calibrate
+                    )
+                    for (label, probability), row in zip(outputs, rows, strict=True):
+                        hits.append(label == row.answer)
+                        if calibrate:
+                            probabilities.append(probability)
                 if calibrate:
-                    yield model, method, task, evaluate(hits, [p for _, p in outputs])
+                    yield model, method, task, evaluate(hits, probabilities)
                 else:
                     pooled.extend(hits)
             if not calibrate:
