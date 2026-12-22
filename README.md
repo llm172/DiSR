@@ -1,7 +1,81 @@
-## Transfer-Prompting: Enhancing Cross-Task Adaptation in Large Language Models via Dual-Stage Prompts Optimization
+# DiSR
 
-## Abstract
-Large Language Models (LLMs) face significant challenges when balancing multiple high-level objectives, such as generating coherent, relevant, and high-quality responses while maintaining efficient task adaptation across diverse tasks. 
-To address these challenges, we introduce **Transfer-Prompting**, a novel two-stage framework designed to enhance cross-task adaptation in prompt generation. The framework comprises two key components: (1) *source prompt construction*, which refines the original prompts on source task datasets to generate source prompts with enhanced generalization ability, and (2) *target prompt generation*, which enhances cross-task adaptation of target prompts by fine-tuning a set of high-scored source prompts on task-specific datasets.
-In each optimization cycle, a reference LLM generates candidate prompts based on historical prompt-score pairs and task descriptions in our designed reference prompt. These candidate prompts are refined iteratively, while a scorer LLM evaluates their effectiveness using the multi-dimensional metrics designed in the objective prompts evaluator—a novel contribution in this work that provides a holistic evaluation of prompt quality and task performance. This feedback loop facilitates continuous refinement, optimizing both prompt quality and task-specific outcomes.
-We validate Transfer-Prompting through extensive experiments across 25 LLMs, including 7 foundation models and 18 specialized models, evaluated on 9 diverse datasets. The results demonstrate that Transfer-Prompting significantly improves task-specific performance, highlighting its potential for enhancing cross-task adaptation in LLMs.
+**Decomposing Prompts into Reusable Scaffolds and Task-Specific Residuals**
+
+This repository runs the zero-shot comparisons in Table 1 and Figure 3. Each trial learns one scaffold per domain and shares the resulting prompts across evaluation models.
+
+- **Manual** uses the domain instruction from Section 4.1.
+- **OPRO** starts with that instruction and optimizes it directly on each target's adaptation set.
+- **DiSR** first maximizes the unweighted mean accuracy across source tasks. Each target then gets a fresh search initialized by scoring the scaffold on its adaptation set. The proposer sees the fixed scaffold at every step and makes small task-specific edits.
+
+Each search runs for 100 steps. PaLM 2-L-IT proposes eight candidates per step at temperature 0.7 and top-p 0.95. The meta-prompt includes up to ten of the best distinct instructions with their scores and one rotating example per task. PaLM 2-L scores each candidate by accuracy. Evaluation uses only the selected instruction and the current question with its four options.
+
+## Setup
+
+Use Python 3.10 or later in a virtual environment. Run commands from the repository root.
+
+```sh
+python -m pip install -r requirements.txt
+```
+
+Set `DISR_BASE_URL` in the environment to the API base of a chat-completions gateway, including the API version if required. Set `DISR_API_KEY` through the environment if the gateway requires bearer authentication. Use HTTPS for remote calls.
+
+The gateway must route the model names in [src/models.py](src/models.py) to their corresponding models. It must accept a single user message at `POST chat/completions` and return indexed choices with text in `message.content`.
+
+- The proposer accepts `n=8`, `temperature`, `top_p` and `seed`. Each response ends with the proposed instruction in square brackets.
+- The scorer and evaluators use greedy decoding with one answer token, A through D. For commonsense evaluation, the gateway must also return the emitted token and its natural log probability in `logprobs.content`.
+
+## Data
+
+Place UTF-8 files under `data/<domain>/`. Each domain needs three disjoint sets of labelled questions.
+
+| Relative path | Contents |
+| --- | --- |
+| `source/<source_task>.jsonl` | One file for each of at least two related source tasks with names distinct from the targets |
+| `adapt/<target>.jsonl` | One optimization set per target, shared by OPRO and DiSR |
+| `test/<target>.*` or `validation/<target>.*` | Complete evaluation split from the table below |
+
+All tasks accept one JSON object per line. Include any passage in the question. Keep choices in A–D order.
+
+```json
+{"question":"Which number is even?","choices":["1","2","3","5"],"answer":"B"}
+```
+
+The loader also reads the native files below. Rename each file as shown. A normalized JSONL file can replace a native file with the same stem. Supply only one file per task and split.
+
+| Domain | Benchmark | File under the domain directory | Questions per trial |
+| --- | --- | --- | ---: |
+| commonsense | [LogiQA](https://github.com/lgw863/LogiQA-dataset), English | `test/logiqa.txt` | 651 |
+| commonsense | [OpenBookQA](https://ai2-public-datasets.s3.amazonaws.com/open-book-qa/OpenBookQA-V1-Sep2018.zip), Main | `test/openbookqa.jsonl` | 500 |
+| commonsense | [CosmosQA](https://github.com/wilburOne/cosmosqa), valid.csv | `validation/cosmosqa.csv` | 1,000 of 2,985 |
+| medicine | [MedMCQA](https://huggingface.co/datasets/openlifescienceai/medmcqa) | `test/medmcqa.jsonl` | 1,000 of 6,150 |
+| law | [AGIEval v1_1](https://github.com/ruixiangcui/AGIEval/tree/main/data/v1_1) | `test/jec-qa-kd.jsonl`, `test/jec-qa-ca.jsonl` | 479 + 533 |
+| finance | [FinEval](https://huggingface.co/datasets/SUFE-AIFLM-Lab/FinEval), val | `validation/advanced_financial_accounting.csv`, `validation/financial_markets.csv`, `validation/corporate_finance.csv` | 21 + 39 + 36 |
+
+MedMCQA records need a gold answer for every question. In the native JSONL schema, `cop` is zero-based (0–3). The loader rejects hidden labels such as `-1`. It checks split sizes and overlap before sampling without replacement. All methods and evaluators share the same sample within a trial.
+
+## Run
+
+Check the local files without making inference requests.
+
+```sh
+python src/main.py --domain commonsense --data data --check-data
+```
+
+Run the four domains independently with the configured gateway.
+
+```sh
+python src/main.py --domain commonsense --data data
+python src/main.py --domain medicine --data data
+python src/main.py --domain law --data data
+python src/main.py --domain finance --data data
+```
+
+Each run uses all evaluators for its domain and three seeds (default `--seeds 0 1 2`). Use `--models GPT-4` for a single commonsense evaluator, `--workers` to control parallel question requests, and `--out` to choose a separate output directory.
+
+## Results
+
+Under `results/<domain>/`, each trial writes `prompts-<seed>.json` and `scores-<seed>.json`. The final `summary.json` reports the mean and sample standard deviation across trials, on a 0–1 scale.
+
+- **Table 1** reports per-dataset accuracy, expected calibration error (15 equal-width bins) and AUROC. Confidence is the probability of the chosen answer token. AUROC ranks correct answers above incorrect ones and is null when only one class occurs.
+- **Figure 3** reports accuracy pooled over the questions in each professional domain.

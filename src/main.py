@@ -1,38 +1,122 @@
-import numpy as np
-from prompt_optimizer import PromptOptimizer
+"""Run the DiSR main comparisons for a single domain."""
 
-# Simulated source and target task datasets for demonstration
-np.random.seed(42)
-source_data = {
-    "task1": [(f"Classify this text: {i}", "positive" if i % 2 == 0 else "negative") for i in range(20)],
-    "task2": [(f"Sentiment analysis: {i}", "positive" if i % 3 == 0 else "negative") for i in range(20)]
-}
-target_data = {
-    "task1": [(f"Evaluate sentiment: {i}", "positive" if i % 2 == 0 else "negative") for i in range(10)]
-}
+import argparse
+import json
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from statistics import fmean, stdev
+
+from data import TARGETS, load_domain
+from metrics import evaluate
+from models import EVALUATORS, Models, connect
+from prompt_optimizer import manual_prompt, optimize
+
+
+def learn(domain, sources, adapt, models):
+    """Share exactly one scaffold across target tasks and evaluation models."""
+    propose, score = models.propose, models.score
+    scaffold = optimize(domain, sources, propose, score)
+    prompts = {}
+    for task, rows in adapt.items():
+        target = {task: rows}
+        prompts[task] = {
+            "Manual": manual_prompt(domain),
+            "OPRO": optimize(domain, target, propose, score),
+            "DiSR": optimize(domain, target, propose, score, scaffold=scaffold),
+        }
+    return scaffold, prompts
+
+
+def benchmark(domain, prompts, test, models, evaluators):
+    """Score the same held-out questions across methods within a trial."""
+    calibrate = domain == "commonsense"
+    for model in evaluators:
+        for method in ("Manual", "OPRO", "DiSR"):
+            pooled = []
+            for task, rows in test.items():
+                outputs = models.predict(model, prompts[task][method], rows, confidence=calibrate)
+                hits = [label == row.answer for (label, _), row in zip(outputs, rows, strict=True)]
+                if calibrate:
+                    yield model, method, task, evaluate(hits, [p for _, p in outputs])
+                else:
+                    pooled.extend(hits)
+            if not calibrate:
+                yield model, method, domain, evaluate(pooled)
+
+
+def summarize(trials):
+    """Compute each metric per trial before averaging. Keep undefined AUROCs null."""
+    groups = defaultdict(list)
+    for trial in trials:
+        for model, method, task, scores in trial:
+            groups[model, method, task].append(scores)
+    rows = []
+    for (model, method, task), group in groups.items():
+        if len(group) != len(trials):
+            raise ValueError("inconsistent trial coverage")
+        row = {"model": model, "method": method, "task": task}
+        for name in group[0]:
+            values = [scores[name] for scores in group]
+            row[name] = None if None in values else {"mean": fmean(values), "sd": stdev(values)}
+        rows.append(row)
+    return rows
+
+
+def save(path, value):
+    path.write_text(
+        json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8"
+    )
+
 
 def main():
-    # Initialize the PromptOptimizer with specified models and max optimization steps
-    optimizer = PromptOptimizer(ref_model_name="gpt2", scorer_model_name="distilbert-base-uncased", max_steps=3)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--domain", required=True, choices=TARGETS)
+    parser.add_argument("--data", type=Path, default=Path("data"))
+    parser.add_argument("--out", type=Path, default=Path("results"))
+    parser.add_argument("--seeds", type=int, nargs=3, default=[0, 1, 2])
+    parser.add_argument("--models", nargs="+", help="subset of the domain's evaluation models")
+    parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument("--check-data", action="store_true", help="check splits without inference")
+    args = parser.parse_args()
+    domain = args.domain
+    evaluators = args.models or EVALUATORS[domain]
+    if len(set(args.seeds)) != 3 or args.workers < 1:
+        parser.error("use three different seeds and a positive worker count")
+    if len(set(evaluators)) != len(evaluators) or set(evaluators) - set(EVALUATORS[domain]):
+        parser.error(f"choose distinct models from {EVALUATORS[domain]}")
 
-    # Combine all source task data into a single dataset
-    source_dataset = [(q, a) for task in source_data.values() for q, a in task]
-    # Combine all target task data into a single dataset
-    target_dataset = [(q, a) for task in target_data.values() for q, a in task]
+    if args.check_data:
+        for seed in args.seeds:
+            sources, adapt, test = load_domain(args.data, domain, seed)
+            print(
+                f"{domain} seed={seed} source={len(sources)} adapt={len(adapt)}",
+                {task: len(rows) for task, rows in test.items()},
+            )
+        return
 
-    # Source Prompt Construction Phase
-    print("=== Source Prompt Construction ===")
-    source_task_desc = "Perform sentiment classification on various texts."
-    source_prompts = optimizer.optimize(source_dataset, source_task_desc, stage="source")
+    out = args.out / domain
+    if (out / "summary.json").exists():
+        parser.error(f"{out} already contains a summary. Use --out to select a new directory.")
+    trials = []
+    with connect() as client, ThreadPoolExecutor(max_workers=args.workers) as pool:
+        for seed in args.seeds:
+            sources, adapt, test = load_domain(args.data, domain, seed)
+            models = Models(client, pool, seed)
+            print(f"{domain} seed={seed} optimizing prompts", flush=True)
+            scaffold, prompts = learn(domain, sources, adapt, models)
+            out.mkdir(parents=True, exist_ok=True)
+            save(out / f"prompts-{seed}.json", {"scaffold": scaffold, "prompts": prompts})
+            print(f"{domain} seed={seed} evaluating {len(evaluators)} models", flush=True)
+            trial = list(benchmark(domain, prompts, test, models, evaluators))
+            save(out / f"scores-{seed}.json", trial)
+            trials.append(trial)
+    save(out / "summary.json", {"seeds": args.seeds, "results": summarize(trials)})
+    print(out / "summary.json")
 
-    # Target Prompt Generation Phase
-    print("\n=== Target Prompt Generation ===")
-    target_task_desc = "Evaluate sentiment for specific texts."
-    target_prompts = optimizer.optimize(target_dataset, target_task_desc, stage="target")
-
-    # Display final results
-    print("\nFinal Source Prompts:", source_prompts)
-    print("Final Target Prompts:", target_prompts)
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (OSError, ValueError) as error:
+        raise SystemExit(str(error)) from error

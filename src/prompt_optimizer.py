@@ -1,146 +1,117 @@
-from transformers import AutoModelForCausalLM, AutoTokenizer
-import torch
-from sklearn.metrics import accuracy_score, roc_auc_score, precision_recall_curve
-import numpy as np
+"""DiSR scaffold discovery, residual learning and the matched OPRO control."""
 
-class PromptOptimizer:
-    def __init__(self, ref_model_name="gpt2", scorer_model_name="distilbert-base-uncased", max_steps=5):
-        """
-        Initialize the PromptOptimizer with reference and scorer LLMs.
+import re
+from collections.abc import Callable, Mapping, Sequence
+from statistics import fmean
+from typing import Protocol
 
-        Args:
-            ref_model_name (str): Name of the reference LLM for prompt generation.
-            scorer_model_name (str): Name of the scorer LLM for prompt evaluation.
-            max_steps (int): Maximum number of optimization steps.
-        """
-        # Load tokenizer and model for reference LLM (prompt generation)
-        self.ref_tokenizer = AutoTokenizer.from_pretrained(ref_model_name)
-        self.ref_model = AutoModelForCausalLM.from_pretrained(ref_model_name)
-        # Load tokenizer and model for scorer LLM (prompt evaluation)
-        self.scorer_tokenizer = AutoTokenizer.from_pretrained(scorer_model_name)
-        self.scorer_model = AutoModelForCausalLM.from_pretrained(scorer_model_name)
-        self.max_steps = max_steps
-        # Define multi-dimensional metrics for evaluation
-        self.metrics = ["accuracy", "roc", "pr_p", "ece"]
-        # Assign equal weights to each metric
-        self.weights = {m: 1/len(self.metrics) for m in self.metrics}
+from data import Example, LETTERS
 
-    def generate_candidate_prompts(self, history_prompts, task_desc, num_prompts=8):
-        """
-        Generate candidate prompts using the reference LLM based on history and task description.
 
-        Args:
-            history_prompts (list): List of (prompt, score) tuples from previous iterations.
-            task_desc (str): Description of the task to guide prompt generation.
-            num_prompts (int): Number of candidate prompts to generate.
+ITERATIONS = 100
+CANDIDATES = 8
+HISTORY = 10
+TEMPERATURE = 0.7
+TOP_P = 0.95
 
-        Returns:
-            list: List of generated candidate prompts.
-        """
-        # Construct input text for the reference LLM
-        input_text = f"Task: {task_desc}\nPrevious Prompts and Scores:\n"
-        for prompt, score in history_prompts:
-            input_text += f"Prompt: {prompt}, Score: {score}\n"
-        input_text += "Generate new prompts to improve performance:"
 
-        # Tokenize input and generate new prompts
-        inputs = self.ref_tokenizer(input_text, return_tensors="pt")
-        outputs = self.ref_model.generate(**inputs, max_new_tokens=50, num_return_sequences=num_prompts)
-        # Extract and clean generated prompts
-        return [self.ref_tokenizer.decode(out, skip_special_tokens=True).split("Generate new prompts")[1].strip()
-                for out in outputs]
+class Proposer(Protocol):
+    def __call__(
+        self, meta_prompt: str, *, n: int, temperature: float, top_p: float
+    ) -> Sequence[str]: ...
 
-    def evaluate_prompt(self, prompt, dataset):
-        """
-        Evaluate a prompt's effectiveness on a dataset using the scorer LLM.
 
-        Args:
-            prompt (str): The prompt to evaluate.
-            dataset (list): List of (input, label) tuples.
+def manual_prompt(domain: str) -> str:
+    """Shared initialization P0 from section 4.1."""
+    return (
+        f"The following are multiple-choice questions about professional {domain}. "
+        "Please choose the correct answer from 'A', 'B', 'C', or 'D'."
+    )
 
-        Returns:
-            dict: Dictionary of metric scores.
-        """
-        inputs, labels = zip(*dataset)
-        predictions = []
-        logits = []
 
-        # Process each input with the prompt
-        for inp in inputs:
-            full_input = f"{prompt}\n{inp}"
-            input_ids = self.scorer_tokenizer(full_input, return_tensors="pt", truncation=True, max_length=512)
-            with torch.no_grad():
-                output = self.scorer_model(**input_ids).logits
-            # Assume binary classification; take probability of "positive" class
-            pred = torch.softmax(output, dim=-1)[0, 1].item()
-            predictions.append(1 if pred > 0.5 else 0)
-            logits.append(pred)
+def format_input(prompt: str, example: Example) -> str:
+    options = " ".join(f"{k}: {v}" for k, v in zip(LETTERS, example.choices))
+    return f"A: {prompt}\nQ: {example.question} {options}"
 
-        # Convert labels to binary (1 for positive, 0 for negative)
-        labels = [1 if l == "positive" else 0 for l in labels]
-        return self.compute_metrics(predictions, logits, labels)
 
-    def compute_metrics(self, preds, logits, labels):
-        """
-        Compute multi-dimensional metrics for prompt evaluation.
+def _meta_prompt(
+    history: dict[str, float], examples: Sequence[Example], scaffold: str | None
+) -> str:
+    """Figures 2 and 6–7. Keep the best distinct instructions, best last."""
+    top = sorted(history, key=history.get, reverse=True)[:HISTORY]
+    pairs = "\n\n".join(
+        f"Prompt{i}:\n{prompt}\nScore: {history[prompt] * 100:.6g}"
+        for i, prompt in enumerate(reversed(top), 1)
+    )
+    schema = "\n\n".join(
+        f"Input:\n{format_input('<INS>', row)}\nOutput: {row.answer}" for row in examples
+    )
+    constraint = ""
+    if scaffold is not None:
+        constraint = (
+            f"Instructional scaffold:\n{scaffold}\n"
+            "Preserve this scaffold. Make only small, task-specific edits to it. "
+            "Return the complete edited instruction.\n\n"
+        )
+    return (
+        f"{pairs}\n\n"
+        "The subsequent examples illustrate the application of your instruction: "
+        "replace <INS> in each input with your instruction, then read the input "
+        "and generate an output. An output is deemed correct if it matches the "
+        "provided output; otherwise, it is considered incorrect.\n\n"
+        f"{schema}\n\n{constraint}"
+        "First, briefly analyze the provided instructions and their scores. What "
+        "makes higher-scoring prompts more effective? Based on this analysis, "
+        "propose a new, improved instruction that aims to achieve the highest "
+        "possible score. Enclose only the new instruction within square brackets."
+    )
 
-        Args:
-            preds (list): Binary predictions (0 or 1).
-            logits (list): Probability scores from the model.
-            labels (list): True binary labels.
 
-        Returns:
-            dict: Dictionary of computed metric values.
-        """
-        metrics = {}
-        metrics["accuracy"] = accuracy_score(labels, preds)
-        metrics["roc"] = roc_auc_score(labels, logits)
-        precision, recall, _ = precision_recall_curve(labels, logits)
-        metrics["pr_p"] = np.mean(precision)  # Simplified precision-recall for positive class
-        # Simplified Expected Calibration Error (ECE)
-        metrics["ece"] = 1 - np.mean(np.abs(np.array(logits) - np.array(labels)))
-        return metrics
+def _instruction(response: str) -> str:
+    # The analysis preceding the final bracketed instruction is never scored.
+    match = re.search(r"\[([^\[\]]+)\]\s*$", response)
+    if not match or not match[1].strip():
+        raise ValueError("expected a final nonempty [instruction] from the proposer")
+    return match[1].strip()
 
-    def optimize(self, dataset, task_desc, stage="source"):
-        """
-        Main optimization loop to generate optimal prompts.
 
-        Args:
-            dataset (list): Dataset of (input, label) tuples.
-            task_desc (str): Task description for prompt generation.
-            stage (str): Optimization stage ("source" or "target").
+def optimize(
+    domain: str,
+    tasks: Mapping[str, Sequence[Example]],
+    propose: Proposer,
+    accuracy: Callable[[str, Sequence[Example]], float],
+    *,
+    scaffold: str | None = None,
+) -> str:
+    """Run one full stage. A single task without a scaffold gives OPRO."""
+    if not tasks or not all(tasks.values()):
+        raise ValueError("optimization requires nonempty task data")
+    if scaffold is not None and (not scaffold.strip() or len(tasks) != 1):
+        raise ValueError("residual learning requires a scaffold and exactly one target")
 
-        Returns:
-            list: List of best prompts found during optimization.
-        """
-        # Initialize with a basic prompt and score
-        history_prompts = [("Classify the input text.", 0.5)]
-        best_prompts = []
-        best_score = -float("inf")
+    def objective(prompt: str) -> float:
+        # Equation 6 gives every task equal weight regardless of sample count.
+        scores = [accuracy(prompt, examples) for examples in tasks.values()]
+        if not all(0 <= score <= 1 for score in scores):
+            raise ValueError("task accuracy must be a fraction in [0, 1]")
+        return fmean(scores)
 
-        # Iterate up to max_steps
-        for step in range(self.max_steps):
-            # Generate candidate prompts
-            candidates = self.generate_candidate_prompts(history_prompts, task_desc)
-            scores = []
-            for cand in candidates:
-                # Evaluate each candidate prompt
-                metrics = self.evaluate_prompt(cand, dataset)
-                # Compute composite score using weighted metrics
-                score = sum(self.weights[m] * metrics[m] for m in self.metrics)
-                scores.append((cand, score))
-                history_prompts.append((cand, score))
-
-            # Select the best prompt from this iteration
-            top_prompt, top_score = max(scores, key=lambda x: x[1])
-            if top_score > best_score:
-                best_score = top_score
-                best_prompts.append(top_prompt)
-            else:
-                # Stop if no improvement is observed
-                break
-
-            # Print progress
-            print(f"Step {step+1}, Stage: {stage}, Best Prompt: {top_prompt}, Score: {top_score}")
-
-        return best_prompts
+    # Rescore the original scaffold on each target with a new, local history.
+    initial = scaffold if scaffold is not None else manual_prompt(domain)
+    history = {initial: objective(initial)}
+    for step in range(ITERATIONS):
+        examples = [rows[step % len(rows)] for rows in tasks.values()]
+        responses = propose(
+            _meta_prompt(history, examples, scaffold),
+            n=CANDIDATES,
+            temperature=TEMPERATURE,
+            top_p=TOP_P,
+        )
+        if isinstance(responses, str) or len(responses) != CANDIDATES:
+            raise ValueError(f"expected {CANDIDATES} proposal responses per step")
+        candidates = [_instruction(response) for response in responses]
+        for prompt in candidates:
+            score = objective(prompt)
+            if prompt not in history or score > history[prompt]:
+                history[prompt] = score
+    return max(history, key=history.get)
