@@ -1,2 +1,5 @@
 httpx==0.28.1
 scikit-learn==1.7.2
+anyio>=4.14.2
+certifi>=2026.10.18
+idna>=3.15
