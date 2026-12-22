@@ -80,8 +80,15 @@ def save(path, value):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--domain", required=True, choices=TARGETS)
-    parser.add_argument("--data", type=Path, default=Path("data"))
-    parser.add_argument("--out", type=Path, default=Path("results"))
+    parser.add_argument(
+        "--data",
+        type=Path,
+        default=Path("data"),
+        help="data root with source, adapt and test or validation splits under each domain",
+    )
+    parser.add_argument(
+        "--out", type=Path, default=Path("results"), help="prompt and score directory"
+    )
     parser.add_argument("--seeds", type=int, nargs=3, default=[0, 1, 2])
     parser.add_argument("--models", nargs="+", help="subset of the domain's evaluation models")
     parser.add_argument("--workers", type=int, default=4)

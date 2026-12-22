@@ -1,11 +1,7 @@
-"""DiSR scaffold discovery, residual learning and the matched OPRO control."""
-
 from collections.abc import Callable, Mapping, Sequence
 from statistics import fmean
-from typing import Protocol
 
 from data import Example, LETTERS
-
 
 ITERATIONS = 100
 CANDIDATES = 8
@@ -14,14 +10,7 @@ TEMPERATURE = 0.7
 TOP_P = 0.95
 
 
-class Proposer(Protocol):
-    def __call__(
-        self, meta_prompt: str, *, n: int, temperature: float, top_p: float
-    ) -> Sequence[str]: ...
-
-
 def manual_prompt(domain: str) -> str:
-    """Shared initialization P0 from section 4.1."""
     return (
         f"The following are multiple-choice questions about professional {domain}. "
         "Please choose the correct answer from 'A', 'B', 'C', or 'D'."
@@ -36,7 +25,6 @@ def format_input(prompt: str, example: Example) -> str:
 def _meta_prompt(
     history: dict[str, float], examples: Sequence[Example], scaffold: str | None
 ) -> str:
-    """Figures 2 and 6–7. Keep the best distinct instructions, best last."""
     top = sorted(history, key=history.get, reverse=True)[:HISTORY]
     pairs = "\n\n".join(
         f"Prompt{i}:\n{prompt}\nScore: {history[prompt] * 100:.0f}"
@@ -87,7 +75,7 @@ def _instruction(response: str) -> str:
 def optimize(
     domain: str,
     tasks: Mapping[str, Sequence[Example]],
-    propose: Proposer,
+    propose,
     accuracy: Callable[[str, Sequence[Example]], float],
     *,
     scaffold: str | None = None,
@@ -99,7 +87,7 @@ def optimize(
         raise ValueError("residual learning requires a scaffold and exactly one target")
 
     def objective(prompt: str) -> float:
-        # Equation 6 gives every task equal weight regardless of sample count.
+        # Each task has equal weight regardless of sample count.
         scores = [accuracy(prompt, examples) for examples in tasks.values()]
         if not all(0 <= score <= 1 for score in scores):
             raise ValueError("task accuracy must be a fraction in [0, 1]")

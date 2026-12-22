@@ -1,5 +1,3 @@
-"""Batched zero-shot inference via a chat-completions gateway."""
-
 import math
 import os
 from collections.abc import Sequence

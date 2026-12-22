@@ -1,5 +1,3 @@
-"""Local, labelled four-choice datasets for the main DiSR evaluation."""
-
 import csv
 import json
 import random
@@ -17,7 +15,7 @@ class Example:
     subtask: str | None = None
 
 
-# A.1. (split, full size, sample size). Keep all rows unless sampling is specified.
+# Split, full size, sample size. None selects all rows.
 TARGETS = {
     "commonsense": {
         "logiqa": ("test", 651, None),
@@ -58,7 +56,7 @@ def _decode(row):
             [row[f"answer{i}"] for i in range(4)],
             _indexed(row["label"]),
         )
-    if "opa" in row:  # MedMCQA with authorized zero-based test labels
+    if "opa" in row:  # MedMCQA
         if row["cop"] in (-1, "-1", None):
             raise ValueError("missing MedMCQA test labels (cop=-1); need zero-indexed gold answers")
         return q, [row[f"op{c}"] for c in "abcd"], _indexed(row["cop"])

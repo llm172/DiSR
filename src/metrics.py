@@ -1,5 +1,3 @@
-"""Zero-shot metrics for Table 1 and Figure 3."""
-
 from collections.abc import Sequence
 from math import ceil, fsum
 from statistics import fmean
